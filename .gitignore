@@ -1,0 +1,5 @@
+*.o
+traffic_light
+traffic_light_sim
+.DS_Store
+.claude/
