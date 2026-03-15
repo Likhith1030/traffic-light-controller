@@ -99,6 +99,7 @@ static void enter_phase(Phase p) {
             break;
 
         case Phase::PED_NS:
+            // NS stays green, pedestrians may cross NS direction
             set_ns(false, false, true);
             set_ew(true,  false, false);
             set_ped_ns(true); set_ped_ew(false);
@@ -113,6 +114,8 @@ static void enter_phase(Phase p) {
             break;
 
         case Phase::EMERGENCY:
+            // Emergency direction driven by IDR sensor bit
+            // If NS sensor active → NS green; else EW green
             if (GPIO_Read(&GPIOB, PIN_SENSOR_EMERGENCY)) {
                 set_ns(false, false, true);
                 set_ew(true,  false, false);
@@ -121,10 +124,11 @@ static void enter_phase(Phase p) {
                 set_ew(false, false, true);
             }
             set_ped_ns(false); set_ped_ew(false);
-            s_duration = 255;
+            s_duration = 255;  // hold until cleared
             break;
 
         case Phase::NIGHT_FLASH:
+            // Handled in tick (flashing), just init state
             s_night_flash_state = false;
             s_duration = 255;
             break;
@@ -150,6 +154,69 @@ static Phase next_normal_phase(Phase p) {
 void FSM_Init() {
     lights_all_off();
     enter_phase(Phase::NS_GREEN);
+}
+
+// ── FSM tick (called every 1s from TIM0 ISR) ─────────────────────────────────
+
+void FSM_Tick() {
+    // Night mode check (hardware switch on PB5)
+    bool night = GPIO_Read(&GPIOB, PIN_SW_NIGHT_MODE);
+    if (night && s_phase != Phase::NIGHT_FLASH) {
+        enter_phase(Phase::NIGHT_FLASH);
+        return;
+    }
+
+    // Emergency overrides everything
+    if (g_req_emergency) {
+        g_req_emergency  = false;
+        g_emergency_active = true;
+        enter_phase(Phase::EMERGENCY);
+        return;
+    }
+    if (g_emergency_active) {
+        // Stay in emergency until sensor de-asserts
+        if (!GPIO_Read(&GPIOB, PIN_SENSOR_EMERGENCY)) {
+            g_emergency_active = false;
+            enter_phase(Phase::NS_GREEN);
+        }
+        return;
+    }
+
+    if (s_phase == Phase::NIGHT_FLASH) {
+        if (!night) { enter_phase(Phase::NS_GREEN); return; }
+        // Toggle both lights every tick
+        s_night_flash_state = !s_night_flash_state;
+        if (s_night_flash_state) {
+            set_ns(false, true, false);   // yellow on
+            set_ew(false, true, false);
+        } else {
+            set_ns(false, false, false);  // all off
+            set_ew(false, false, false);
+        }
+        return;
+    }
+
+    s_elapsed++;
+
+    // Pedestrian requests: honour at end of current NS or EW green
+    if (s_elapsed >= s_duration) {
+        if (s_phase == Phase::NS_GREEN && g_req_ped_ns) {
+            g_req_ped_ns = false;
+            enter_phase(Phase::PED_NS);
+        } else if (s_phase == Phase::EW_GREEN && g_req_ped_ew) {
+            g_req_ped_ew = false;
+            enter_phase(Phase::PED_EW);
+        } else if (s_phase == Phase::PED_NS || s_phase == Phase::PED_EW) {
+            // After pedestrian walk, go to yellow then cycle continues
+            if (s_phase == Phase::PED_NS) {
+                enter_phase(Phase::NS_YELLOW);
+            } else {
+                enter_phase(Phase::EW_YELLOW);
+            }
+        } else {
+            enter_phase(next_normal_phase(s_phase));
+        }
+    }
 }
 
 Phase FSM_GetPhase() { return s_phase; }
